@@ -48,17 +48,71 @@ class OutlinesGrammar(BaseGrammarObject):
         super().__init__()
         self.guide = guide
         self.state = 0
+        self.state_history: list[int] = []
+        self._eos_token_id = self._extract_eos_token_id(guide)
+
+    @staticmethod
+    def _extract_eos_token_id(guide: RegexGuide) -> Optional[int]:
+        eos_tensor = getattr(guide, "eos_tensor", None)
+        if isinstance(eos_tensor, torch.Tensor) and eos_tensor.numel() == 1:
+            return int(eos_tensor.item())
+        eos_token_id = getattr(guide, "eos_token_id", None)
+        if isinstance(eos_token_id, int) and not isinstance(eos_token_id, bool):
+            return eos_token_id
+        return None
+
+    def _is_final_state(self, state: int) -> bool:
+        is_final = getattr(self.guide, "is_final_state", None)
+        return bool(is_final(state)) if callable(is_final) else False
 
     def accept_token(self, token: int):
-        self.state = self.guide.get_next_state(self.state, token)
+        if self.finished:
+            return
+        next_state = self.guide.get_next_state(self.state, token)
+        if next_state == -1:
+            # RegexGuide returns -1 both for a valid EOS transition out of a
+            # final state and for a rejected token. Allow EOS from a final
+            # state, and reject everything else without mutating state so
+            # speculative tree traversal can prune and roll back cleanly.
+            if (
+                self._eos_token_id is not None
+                and token == self._eos_token_id
+                and (self.state == -1 or self._is_final_state(self.state))
+            ):
+                self.state_history.append(self.state)
+                self.state = -1
+                return
+            raise ValueError(f"Token {token} not accepted in state {self.state}")
+        self.state_history.append(self.state)
+        self.state = next_state
+
+    def rollback(self, k: int) -> None:
+        if k <= 0:
+            return
+        if k > len(self.state_history):
+            raise ValueError(
+                f"Cannot rollback {k} tokens; only {len(self.state_history)} in history"
+            )
+        self.state = self.state_history[-k]
+        del self.state_history[-k:]
+        self.finished = False
+
+    def is_terminated(self) -> bool:
+        return self.finished or self.state == -1
 
     def try_accept_tokens(self, tokens: list[int]) -> bool:
+        if self.is_terminated():
+            return False
         state = self.state
+        visited: list[int] = []
         for token in tokens:
             # RegexGuide reports a rejected token as the dead state -1, not an error.
-            state = self.guide.get_next_state(state, token)
-            if state == -1:
+            next_state = self.guide.get_next_state(state, token)
+            if next_state == -1:
                 return False
+            visited.append(state)
+            state = next_state
+        self.state_history.extend(visited)
         self.state = state
         return True
 
@@ -68,11 +122,15 @@ class OutlinesGrammar(BaseGrammarObject):
         return torch.zeros(batch_size, vocab_size, dtype=torch.bool, device=device)
 
     @staticmethod
+    def reset_vocab_mask(vocab_mask: torch.Tensor) -> None:
+        vocab_mask.fill_(False)
+
+    @staticmethod
     def move_vocab_mask(vocab_mask: torch.Tensor, device) -> torch.Tensor:
         return vocab_mask
 
     def fill_vocab_mask(self, vocab_mask: torch.Tensor, idx: int) -> None:
-        tokens = torch.tensor(
+        tokens = torch.as_tensor(
             self.guide.get_next_instruction(self.state).tokens, dtype=torch.int64
         ).to(vocab_mask.device, non_blocking=True)
         vocab_mask = vocab_mask[idx]

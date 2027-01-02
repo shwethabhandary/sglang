@@ -105,6 +105,7 @@ def _traverse_tree_dfs(
     allocate_token_bitmask: torch.Tensor,
     bitmask_cpu,
     vocab_size: Optional[int],
+    is_bool_mask: bool = False,
 ):
     while curr != -1:
         sibling = retrieve_next_sibling[curr]
@@ -116,25 +117,45 @@ def _traverse_tree_dfs(
                 curr = sibling
                 continue
 
-            # 32 mask bits are packed per int32.
-            word_idx = current_token // 32
-            bit_idx = current_token % 32
-            parent_word = (
-                int(bitmask_cpu[parent_pos, word_idx])
-                if bitmask_cpu is not None
-                else int(allocate_token_bitmask[parent_pos, word_idx])
-            )
-            if (parent_word & (1 << bit_idx)) == 0:
-                curr = sibling
-                continue
+            if is_bool_mask:
+                # Dense bool masks (e.g. Outlines) use True for masked-out tokens.
+                if (
+                    current_token < 0
+                    or current_token >= allocate_token_bitmask.shape[1]
+                ):
+                    curr = sibling
+                    continue
+                parent_blocked = (
+                    bool(bitmask_cpu[parent_pos, current_token])
+                    if bitmask_cpu is not None
+                    else bool(allocate_token_bitmask[parent_pos, current_token])
+                )
+                if parent_blocked:
+                    curr = sibling
+                    continue
+            else:
+                # 32 mask bits are packed per int32.
+                word_idx = current_token // 32
+                bit_idx = current_token % 32
+                parent_word = (
+                    int(bitmask_cpu[parent_pos, word_idx])
+                    if bitmask_cpu is not None
+                    else int(allocate_token_bitmask[parent_pos, word_idx])
+                )
+                if (parent_word & (1 << bit_idx)) == 0:
+                    curr = sibling
+                    continue
 
             try:
                 grammar.accept_token(current_token)
             except ValueError:
                 # Mask/matcher desync (e.g. a disagg retracted-request double-accept):
-                # clear the bit in the parent row and prune this branch instead of
-                # raising. The accept failed, so no rollback is owed for this node.
-                allocate_token_bitmask[parent_pos, word_idx] &= ~(1 << bit_idx)
+                # mask out the token in the parent row and prune this branch instead
+                # of raising. The accept failed, so no rollback is owed for this node.
+                if is_bool_mask:
+                    allocate_token_bitmask[parent_pos, current_token] = True
+                else:
+                    allocate_token_bitmask[parent_pos, word_idx] &= ~(1 << bit_idx)
                 curr = sibling
                 continue
             accepted_token = True
@@ -154,6 +175,7 @@ def _traverse_tree_dfs(
                         allocate_token_bitmask,
                         bitmask_cpu,
                         vocab_size,
+                        is_bool_mask=is_bool_mask,
                     )
         except BaseException:
             if accepted_token:
@@ -227,6 +249,7 @@ def traverse_tree(
         allocate_token_bitmask,
         bitmask_cpu,
         vocab_size,
+        is_bool_mask=allocate_token_bitmask.dtype == torch.bool,
     )
 
 

@@ -6,7 +6,7 @@ import weakref
 
 import torch
 
-from sglang.srt.sampling.grammar_mask import traverse_tree
+from sglang.srt.sampling.grammar_mask import grammar_commit_limit, traverse_tree
 from sglang.srt.sampling.host_verify_tree import HostVerifyTree
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -270,6 +270,120 @@ class TestTraverseTree(CustomTestCase):
         finally:
             if was_enabled:
                 gc.enable()
+
+
+class _ByteOutlinesTokenizer:
+    """Minimal byte-level tokenizer compatible with outlines' RegexGuide."""
+
+    def __init__(self):
+        self.vocabulary = {chr(i): i for i in range(128)}
+        self.eos_token = "<eos>"
+        self.eos_token_id = 128
+        self.vocabulary[self.eos_token] = self.eos_token_id
+        self.special_tokens = {self.eos_token}
+
+    def convert_token_to_string(self, token):
+        return token
+
+
+class TestOutlinesSpeculativeGrammarMask(CustomTestCase):
+    """Outlines uses a dense bool mask (True = blocked) and needs state rollback
+    for speculative verify tree traversal."""
+
+    def _make_outlines_grammar(self, regex: str):
+        from outlines.fsm.guide import RegexGuide
+
+        from sglang.srt.constrained.outlines_backend import OutlinesGrammar
+
+        tok = _ByteOutlinesTokenizer()
+        guide = RegexGuide.from_regex(regex, tok)
+        return OutlinesGrammar(guide), tok
+
+    @staticmethod
+    def _allowed_ids(mask: torch.Tensor, row: int) -> list[int]:
+        return [t for t in range(mask.shape[1]) if not bool(mask[row, t])]
+
+    def test_traverse_tree_enforces_outlines_regex_and_rolls_back(self):
+        grammar, tok = self._make_outlines_grammar(r"[0-9]{3}-[a-z]{2,8}")
+        vocab_size = len(tok.vocabulary)
+        digits = [ord(c) for c in "0123456789"]
+
+        # Tree:
+        #   0 (root) -> 1 ('1', id=49) -> 2 ('2', id=50) -> 3 ('3', id=51) -> 4 ('-', id=45)
+        #            -> 5 (' ', id=32, multiple of 32 — invalid at root, must be pruned)
+        #            -> 6 ('9', id=57) -> 7 ('a', id=97, invalid after 1 digit, must be pruned)
+        rnt = torch.tensor([1, 2, 3, 4, -1, -1, 7, -1], dtype=torch.int32)
+        rns = torch.tensor([-1, 5, -1, -1, -1, 6, -1, -1], dtype=torch.int32)
+        draft = torch.tensor(
+            [0, ord("1"), ord("2"), ord("3"), ord("-"), ord(" "), ord("9"), ord("a")],
+            dtype=torch.int64,
+        )
+        mask = grammar.allocate_vocab_mask(vocab_size, len(draft), "cpu")
+
+        traverse_tree(rnt, rns, draft, grammar, mask, vocab_size=vocab_size)
+
+        self.assertEqual(grammar.state, 0)
+        self.assertEqual(grammar.state_history, [])
+        self.assertEqual(self._allowed_ids(mask, 0), digits)
+        self.assertEqual(self._allowed_ids(mask, 1), digits)
+        self.assertEqual(self._allowed_ids(mask, 2), digits)
+        self.assertEqual(self._allowed_ids(mask, 3), [ord("-")])
+        self.assertEqual(
+            self._allowed_ids(mask, 4), [ord(c) for c in "abcdefghijklmnopqrstuvwxyz"]
+        )
+        self.assertEqual(self._allowed_ids(mask, 6), digits)
+
+    def test_bool_mask_desync_reject_masks_parent_without_rollback(self):
+        grammar, tok = self._make_outlines_grammar(r"ab|ac")
+        vocab_size = len(tok.vocabulary)
+        # Leave parent mask all-False so accept_token() itself rejects 'x' (desync path).
+        grammar.fill_vocab_mask = lambda vocab_mask, idx: None
+        rnt = torch.tensor([1, 2, -1, -1], dtype=torch.int32)
+        rns = torch.tensor([-1, -1, 3, -1], dtype=torch.int32)
+        draft = torch.tensor([0, ord("a"), ord("x"), ord("b")], dtype=torch.int64)
+        mask = grammar.allocate_vocab_mask(vocab_size, len(draft), "cpu")
+
+        traverse_tree(rnt, rns, draft, grammar, mask, vocab_size=vocab_size)
+
+        self.assertEqual(grammar.state, 0)
+        self.assertEqual(grammar.state_history, [])
+        self.assertTrue(bool(mask[1, ord("x")]))
+        self.assertFalse(bool(mask[1, ord("b")]))
+
+    def test_outlines_accept_eos_rollback_and_commit_limit(self):
+        grammar, tok = self._make_outlines_grammar(r"[0-9]{3}-[a-z]{2,8}")
+        eos = tok.eos_token_id
+
+        # Early EOS and invalid tokens raise without mutating state.
+        with self.assertRaises(ValueError):
+            grammar.accept_token(eos)
+        with self.assertRaises(ValueError):
+            grammar.accept_token(ord("a"))
+        self.assertEqual(grammar.state, 0)
+        self.assertEqual(grammar.state_history, [])
+
+        # Accept via try_accept_tokens + accept_token, then roll back across EOS.
+        self.assertTrue(grammar.try_accept_tokens([ord(c) for c in "123-a"]))
+        state_before_b = grammar.state
+        self.assertEqual(
+            grammar_commit_limit(grammar, [ord("b"), eos, ord("z")]),
+            2,
+        )
+        self.assertEqual(grammar.state, state_before_b)
+        self.assertFalse(grammar.is_terminated())
+
+        grammar.accept_token(ord("b"))
+        state_at_final = grammar.state
+        grammar.accept_token(eos)
+        self.assertTrue(grammar.is_terminated())
+
+        grammar.rollback(1)
+        self.assertFalse(grammar.is_terminated())
+        self.assertEqual(grammar.state, state_at_final)
+
+        grammar.rollback(len("123-ab"))
+        self.assertEqual(grammar.state, 0)
+        self.assertEqual(grammar.state_history, [])
 
 
 if __name__ == "__main__":
